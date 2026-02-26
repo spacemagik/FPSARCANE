@@ -1,6 +1,8 @@
 # gaussian-splat-character-controller
 A physics-based character controller navigating a Gaussian splat scene using SparkJS, Three.js, and Rapier.
 
+![Gaussian Splat Character Controller Demo](https://pj2wznv2v5.ufs.sh/f/BSmG1RlIUN5DZGBvQ5NHCFOq01AyLvit7EwznkYjBDpSKsTR)
+
 ## Features
 
 - **Gaussian splat rendering** – Spark.js renders a 3D scene from `village 3.spz` with depth-of-field (adjustable focal distance and aperture in the GUI).
