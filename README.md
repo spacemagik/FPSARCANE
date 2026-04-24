@@ -1,4 +1,7 @@
 # gaussian-splat-character-controller
+
+👉 [Try the live link here](https://first-person-character-controller.netlify.app)
+
 A physics-based character controller navigating a Gaussian splat scene using SparkJS, Three.js, and Rapier.
 
 ![Gaussian Splat Character Controller Demo](https://pj2wznv2v5.ufs.sh/f/BSmG1RlIUN5DZGBvQ5NHCFOq01AyLvit7EwznkYjBDpSKsTR)
