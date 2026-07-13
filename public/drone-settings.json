@@ -1,0 +1,73 @@
+{
+  "v": 1,
+  "flight": {
+    "mode": "hover",
+    "hoverHeight": 1.6,
+    "bobAmount": 0.12,
+    "bobSpeed": 1.4,
+    "swayAmount": 0.08,
+    "tiltDeg": 6,
+    "yawDrift": 8,
+    "patrolRadius": 2.6,
+    "patrolSpeed": 1.2,
+    "bankDeg": 22,
+    "aggroStrafe": 1.4,
+    "aggroStrafeSpeed": 1.1,
+    "aggroBobMult": 2.2
+  },
+  "rotors": {
+    "spinSpeed": 22,
+    "counterRotate": true
+  },
+  "weapons": {
+    "autoFire": true,
+    "fireMode": "both guns",
+    "burstCount": 3,
+    "burstGap": 0.07,
+    "burstInterval": 1.4,
+    "speed": 26,
+    "range": 30,
+    "size": 0.01,
+    "stretch": 14.5,
+    "color": "#e30fff",
+    "glow": 3,
+    "flash": true,
+    "impactFlash": true,
+    "impactSize": 0.35
+  },
+  "fx": {
+    "coreColor": "#c721e8",
+    "coreIntensity": 4.8,
+    "corePulse": 1.9,
+    "thrusterColor": "#a600ff",
+    "thrusterIntensity": 1.45,
+    "thrusterFlicker": 0.55,
+    "bloomStrength": 1.15,
+    "bloomRadius": 0.5,
+    "bloomThreshold": 0.55
+  },
+  "model": {
+    "scale": 1,
+    "rotX": 0,
+    "rotY": 180,
+    "rotZ": 0
+  },
+  "mounts": {
+    "showMarkers": false,
+    "markerColor": "#ba21b5",
+    "muzzleX": 0.48,
+    "muzzleY": -0.18,
+    "muzzleZ": -0.5,
+    "showThrusters": true,
+    "thrusterX": 0.25,
+    "thrusterY": -0.2,
+    "thrusterZ": 0.45,
+    "thrusterSize": 0.14
+  },
+  "target": {
+    "show": true,
+    "x": 0,
+    "y": 1.4,
+    "z": -7
+  }
+}

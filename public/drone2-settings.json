@@ -1,0 +1,40 @@
+{
+  "v": 1,
+  "flight": {
+    "hoverHeight": 1.5,
+    "bobAmount": 0.14,
+    "bobSpeed": 1.7,
+    "swayAmount": 0.09
+  },
+  "weapons": {
+    "fireMode": "both guns",
+    "burstCount": 2,
+    "burstGap": 0.09,
+    "burstInterval": 1.8,
+    "speed": 24,
+    "size": 0.04,
+    "stretch": 7,
+    "color": "#ff4d6a",
+    "glow": 3,
+    "flash": true,
+    "flashSize": 0.24,
+    "impactFlash": true,
+    "impactSize": 0.3
+  },
+  "fx": {
+    "coreColor": "#59f2ff",
+    "coreIntensity": 2.2,
+    "corePulse": 2.4
+  },
+  "model": {
+    "scale": 0.75,
+    "rotX": 0,
+    "rotY": 180,
+    "rotZ": 0
+  },
+  "mounts": {
+    "muzzleX": 0,
+    "muzzleY": 0,
+    "muzzleZ": -0.6
+  }
+}

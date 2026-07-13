@@ -134,3 +134,11 @@ dist
 .yarn/build-state.yml
 .yarn/install-state.gz
 .pnp.*
+
+# --- project additions ---
+.DS_Store
+dist/
+# unused scene experiments (large)
+public/otuside.spz
+public/village.spz
+public/village2.spz

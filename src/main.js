@@ -6,9 +6,25 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
 import { SplatMesh, SparkRenderer } from '@sparkjsdev/spark'
 import { GUI } from 'lil-gui'
+import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh'
+import { createGunSystem } from './gun.js'
+import { createNpcSystem } from './npc.js'
+import { createMistSystem } from './fog.js'
+import { createDroneSystem } from './drone.js'
+import { createQuestSystem } from './quest.js'
+import { createPickupSystem } from './pickups.js'
+import { createErrandSystem } from './errands.js'
+import { createPropSystem } from './props.js'
+import { createArcaneUI } from './ui.js'
 import './style.css'
+
+// Fast raycasts (BVH) — used by fog line-of-sight checks and NPC floor snaps
+THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree
+THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree
+THREE.Mesh.prototype.raycast = acceleratedRaycast
 
 // Scene setup
 const scene = new THREE.Scene()
@@ -41,8 +57,8 @@ const postProcessingParams = {
   enabled: true,
   vignetteIntensity: 0.4,
   vignetteSmoothness: 0.65,
-  saturation: 1.00,
-  contrast: 1.00,
+  saturation: 1.41,
+  contrast: 1.06,
   brightness: 1.30,
   chromaticAberration: 0.3,
   filmGrain: 0.05,
@@ -69,7 +85,11 @@ const PostProcessShader = {
     time: { value: 0 },
     exposure: { value: 1.0 },
     toneMapping: { value: 1.0 },
-    sharpStrength: { value: 0.25 }
+    sharpStrength: { value: 0.25 },
+    // Bufo's tincture: 0..1 envelope + its own continuous clock (the grain
+    // `time` wraps every 10s, which would make the warp jump)
+    trip: { value: 0 },
+    tripTime: { value: 0 }
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -92,6 +112,8 @@ const PostProcessShader = {
     uniform float exposure;
     uniform float toneMapping;
     uniform float sharpStrength;
+    uniform float trip;
+    uniform float tripTime;
     varying vec2 vUv;
 
     float random(vec2 st) {
@@ -100,12 +122,32 @@ const PostProcessShader = {
 
     void main() {
       vec2 uv = vUv;
+
+      // Tincture trip: the whole screen rolls, breathes, and runs liquid
+      if (trip > 0.001) {
+        vec2 d = uv - 0.5;
+        // slow drunken roll around the screen center
+        float ang = sin(tripTime * 1.7) * 0.07 * trip;
+        float cs = cos(ang);
+        float sn = sin(ang);
+        d = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+        // breathing zoom, in and out like a heartbeat
+        float zoom = 1.0 - 0.09 * trip * (0.5 + 0.5 * sin(tripTime * 2.6));
+        uv = 0.5 + d * zoom;
+        // two layers of liquid warp at different frequencies
+        uv += vec2(
+          sin(uv.y * 12.0 + tripTime * 3.1) + 0.6 * sin(uv.y * 27.0 - tripTime * 2.3),
+          cos(uv.x * 10.0 + tripTime * 2.7) + 0.6 * cos(uv.x * 21.0 + tripTime * 3.9)
+        ) * 0.009 * trip;
+      }
+
       vec2 dir = uv - 0.5;
       float dist = length(dir);
       vec2 dirNorm = (dist > 0.001) ? dir / dist : vec2(0.0);
 
       // Chromatic aberration: offset R/B in radial direction (scale so it's visible)
-      float caOffset = chromaticAberration * 0.035 * dist;
+      // (the trip cranks it way past the GUI range)
+      float caOffset = (chromaticAberration + trip * 5.0) * 0.035 * dist;
       float r = texture2D(tDiffuse, uv + dirNorm * caOffset).r;
       float g = texture2D(tDiffuse, uv).g;
       float b = texture2D(tDiffuse, uv - dirNorm * caOffset).b;
@@ -120,6 +162,17 @@ const PostProcessShader = {
       // Saturation
       float lum = dot(color, vec3(0.299, 0.587, 0.114));
       color = mix(vec3(lum), color, saturation);
+
+      // Tincture trip: ghost double-vision, drifting rainbow tint, oversaturation
+      if (trip > 0.001) {
+        vec2 ghostOff = vec2(sin(tripTime * 1.3), cos(tripTime * 1.1)) * 0.014 * trip;
+        vec3 ghost = texture2D(tDiffuse, uv + ghostOff).rgb * brightness;
+        color = mix(color, ghost, 0.35 * trip);
+        float lumT = dot(color, vec3(0.299, 0.587, 0.114));
+        vec3 rainbow = 0.5 + 0.5 * cos(tripTime * 1.5 + lumT * 6.2831 + vec3(0.0, 2.094, 4.188));
+        color = mix(color, color * (0.55 + rainbow), 0.4 * trip);
+        color = mix(vec3(lumT), color, 1.0 + 0.6 * trip);
+      }
 
       // Sharpening (unsharp mask: color + (color - blur) * strength; blur uses same pipeline)
       vec2 pixelSize = 1.0 / resolution;
@@ -191,12 +244,23 @@ postProcessPass.uniforms.sharpStrength.value = postProcessingParams.sharpStrengt
 // Set initial camera position
 camera.position.set(0, 2, 0)
 
+// Separate scene for the gun viewmodel: rendered in its own pass after
+// post-processing, so world effects (vignette, tone mapping, CA...) never
+// touch the gun, and the splat pipeline is never rendered twice.
+// The camera lives here; it can still render the main scene just fine.
+const gunScene = new THREE.Scene()
+gunScene.add(camera)
+gunScene.add(new THREE.AmbientLight(0xffffff, 0.6))
+const gunKeyLight = new THREE.DirectionalLight(0xffffff, 0.9)
+gunKeyLight.position.set(2, 4, 3)
+gunScene.add(gunKeyLight)
+
 // Add lighting
 const ambientLight = new THREE.AmbientLight(0xffffff, 0.5)
 scene.add(ambientLight)
 
 const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8)
-directionalLight.position.set(10, 15, 10)
+directionalLight.position.set(1.5, 25, 1.5) // nearly overhead so shadows pool underneath
 directionalLight.target.position.set(0, 0, 0)
 scene.add(directionalLight.target)
 scene.add(directionalLight)
@@ -210,16 +274,17 @@ directionalLight.shadow.camera.top = 35
 directionalLight.shadow.camera.bottom = -35
 directionalLight.shadow.bias = -0.0001
 
-// Ground: shadow catcher only (invisible plane, only ball shadows visible)
-const groundGeometry = new THREE.PlaneGeometry(80, 80)
+// Ground plane: kept for reference/GUI, but shadows are caught by per-NPC
+// discs at their feet (see npc.js), so this one stays invisible
+const groundGeometry = new THREE.PlaneGeometry(120, 120)
 const groundMaterial = new THREE.ShadowMaterial({ opacity: 0 })
 groundMaterial.side = THREE.DoubleSide
 groundMaterial.depthWrite = false // don't block splat or other transparent objects
 const ground = new THREE.Mesh(groundGeometry, groundMaterial)
 ground.rotation.x = -Math.PI / 2
-ground.position.y = -3
-ground.receiveShadow = true
-ground.renderOrder = -1 // render before splat so splat draws on top
+ground.position.y = -0.27
+ground.receiveShadow = false
+ground.renderOrder = -1
 scene.add(ground)
 
 // Character controller parameters (can be adjusted via GUI)
@@ -238,12 +303,14 @@ const minJumpVelocity = Math.sqrt(2 * Math.abs(jumpGravity) * minJumpHeight)
 let characterParams = {
   walkSpeed: 0.1,
   runSpeed: 0.2,
+  eyeHeight: 0.75, // camera height above character body center (eye ≈ 1.7m above feet)
+
   jumpForce: 0.2, // Scale factor for jump height (GUI: Jump Force)
-  autostepMaxHeight: 2,
+  autostepMaxHeight: 0.6, // climbs curbs, thresholds, stairs, rubble
   autostepMinWidth: 0.05,
   maxSlopeClimbAngle: 75,
   minSlopeSlideAngle: 30,
-  snapToGroundDistance: 0.15, // Slightly higher = more solid landing
+  snapToGroundDistance: 0.3, // stays planted walking over bumpy trimesh ground
   characterOffset: 0.1,
   accelerationTimeAirborne: 0.18, // Lower = more air control (tighter feel)
   accelerationTimeGrounded: 0.025,
@@ -277,8 +344,10 @@ function createCharacterController() {
   
   characterRigidBody = world.createRigidBody(characterBodyDesc)
   
-  // Create capsule collider (height 2.25, radius 0.5)
-  const characterColliderDesc = RAPIER.ColliderDesc.capsule(1.125, 0.5)
+  // Human-sized capsule: capsule(halfCylinderHeight, radius) — total height
+  // = 2*0.55 + 2*0.35 = 1.8m, 0.7m wide. (The old 1.125/0.5 was secretly a
+  // 3.25m-tall, 1m-wide giant that couldn't fit through doorways.)
+  const characterColliderDesc = RAPIER.ColliderDesc.capsule(0.55, 0.35)
   characterCollider = world.createCollider(characterColliderDesc, characterRigidBody)
   
   // Create visual representation (capsule mesh - using cylinder + 2 spheres)
@@ -514,6 +583,42 @@ import('@dimforge/rapier3d-compat').then(async (RAPIERModule) => {
 // First-person camera controls using PointerLockControls
 const pointerLockControls = new PointerLockControls(camera, renderer.domElement)
 
+// Placement gizmo: drag arrows on a character/prop while its GUI tab is open.
+// One shared TransformControls — whichever tab was opened last owns it.
+// (Press Esc to free the mouse, then drag the arrows.)
+const placementControls = new TransformControls(camera, renderer.domElement)
+placementControls.setSize(0.85)
+scene.add(placementControls.getHelper())
+let placementOnDrop = null
+let placementDragAxis = null
+let placementLastDragEnd = 0
+placementControls.addEventListener('dragging-changed', (e) => {
+  if (e.value) {
+    placementDragAxis = placementControls.axis
+  } else {
+    placementLastDragEnd = performance.now()
+    if (placementOnDrop) placementOnDrop(placementDragAxis)
+  }
+})
+const placementGizmo = {
+  attach(object, onDrop = null) {
+    placementOnDrop = onDrop
+    placementControls.attach(object)
+  },
+  detach(object = null) {
+    // only detach if the closing tab still owns the gizmo
+    if (object && placementControls.object !== object) return
+    placementOnDrop = null
+    placementControls.detach()
+  },
+  get busy() {
+    // the click event lands AFTER mouseup ends the drag, so a short grace
+    // window keeps that click from re-locking the pointer mid-editing
+    return placementControls.dragging || placementControls.axis !== null ||
+      performance.now() - placementLastDragEnd < 400
+  },
+}
+
 // Ball shooter: shared geometry, random teal hues per ball
 const shotBallGeometry = new THREE.SphereGeometry(0.32, 12, 12) // radius 0.32 = diameter 0.64
 // Random teal hue: yellow-teal (140–160°), green-teal (160–180°), cyan-teal (180–200°)
@@ -569,18 +674,32 @@ function shootBall() {
   }
 }
 
-// Click: when pointer locked, shoot once; otherwise request pointer lock
-document.addEventListener('click', () => {
-  if (document.pointerLockElement === renderer.domElement) {
-    shootBall()
-  } else if (characterRigidBody) {
+// Click: when not locked, request pointer lock (firing is handled on mousedown).
+// Only for clicks on the game canvas itself — clicking GUI panels must NOT
+// steal the mouse back, or the placement gizmo can never be dragged
+document.addEventListener('click', (e) => {
+  if (e.target !== renderer.domElement) return
+  if (placementGizmo.busy) return // clicking/dragging the placement arrows
+  if (document.pointerLockElement !== renderer.domElement && characterRigidBody) {
     pointerLockControls.lock()
   }
 })
 
-// Hold to shoot: mousedown (when locked) = continuous fire, mouseup = stop
+// R: reload the gun, F: fire
+window.addEventListener('keydown', (event) => {
+  if (document.pointerLockElement !== renderer.domElement) return
+  const key = event.key.toLowerCase()
+  if (key === 'r') gun.reload()
+  if (key === 'f' && !event.repeat) gun.fire()
+})
+
+// Hold to shoot: mousedown (when locked) = fire now + continuous fire, mouseup = stop
 document.addEventListener('mousedown', () => {
-  if (document.pointerLockElement === renderer.domElement) shooting = true
+  if (document.pointerLockElement === renderer.domElement) {
+    gun.fire()
+    lastShotTime = performance.now()
+    shooting = true
+  }
 })
 document.addEventListener('mouseup', () => {
   shooting = false
@@ -589,6 +708,9 @@ document.addEventListener('mouseup', () => {
 // Handle pointer lock changes
 document.addEventListener('pointerlockchange', () => {
   const isLocked = document.pointerLockElement === renderer.domElement
+  // The gizmo only responds to a free cursor — while playing, the centered
+  // (hidden) mouse must never hover-grab an arrow
+  placementControls.enabled = !isLocked
   if (isLocked) {
     console.log('Pointer locked - First person mode enabled')
   } else {
@@ -596,11 +718,14 @@ document.addEventListener('pointerlockchange', () => {
   }
 })
 
-// Load the village 3.spz splat file
-const village = new SplatMesh({ url: '/village2.spz' })
-village.scale.set(5, 5, 5) // Set scale to 5
+// Load the scene splat (industrial alleyway with intricate piping — big city)
+// .rad = Spark 2 streaming LoD format: shows a coarse version instantly and
+// pages detail in/out around the player, so the huge scene stays smooth
+// Scale 1: the collider GLB is in the splat's native (metric) units
+const village = new SplatMesh({ url: '/city.rad', paged: true })
+village.scale.set(1, 1, 1)
 village.rotation.y = 0 // Set Y rotation to 0
-village.position.set(0, 0, 22) // Set position to (0, 0, 22)
+village.position.set(0, 0, 0)
 scene.add(village)
 
 // Load the collider-v2.glb model (Draco-compressed; DRACOLoader is set on loader)
@@ -623,70 +748,66 @@ function createColliderFromModel() {
     colliderRigidBody = null
   }
   
-  // Update matrix to ensure quaternion is set correctly
+  // Update matrices so each mesh's full world transform (including transforms
+  // baked inside the GLB by the collider-builder tool) is current
   colliderModel.updateMatrixWorld(true)
   
-  // Create static collider from mesh
+  // Bake every mesh into ONE world-space trimesh so nothing in the file's
+  // node hierarchy is lost (the old code ignored baked node transforms)
+  const allVertices = []
+  const allIndices = []
+  let vertexOffset = 0
+  const _v = new THREE.Vector3()
+  
   colliderModel.traverse((child) => {
     if (child.isMesh) {
-      const geometry = child.geometry
-      const vertices = geometry.attributes.position.array
-      const indices = geometry.index ? geometry.index.array : null
-      
-      // Use vertices in local space (scaled to match model scale)
-      // The rigid body transform will handle position and rotation
-      const verticesArray = new Float32Array(vertices.length)
-      for (let i = 0; i < vertices.length; i += 3) {
-        // Apply scale to vertices (they're in local space relative to rigid body)
-        verticesArray[i] = vertices[i] * colliderModel.scale.x
-        verticesArray[i + 1] = vertices[i + 1] * colliderModel.scale.y
-        verticesArray[i + 2] = vertices[i + 2] * colliderModel.scale.z
+      const posAttr = child.geometry.attributes.position
+      const index = child.geometry.index
+      if (!posAttr || !index) return
+      for (let i = 0; i < posAttr.count; i++) {
+        _v.fromBufferAttribute(posAttr, i).applyMatrix4(child.matrixWorld)
+        allVertices.push(_v.x, _v.y, _v.z)
       }
-      
-      const indicesArray = indices ? new Uint32Array(indices) : null
-      
-      if (indicesArray && indicesArray.length > 0) {
-        // Ensure model's transform is up to date
-        colliderModel.updateMatrixWorld(true)
-        
-        // Create static rigid body at model's position and rotation
-        // Vertices are in local space (scaled), so rigid body transform handles the rest
-        // Apply 180 degree rotation around X axis to fix upside down collider
-        const modelQuat = colliderModel.quaternion.clone()
-        const flipRotation = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI)
-        modelQuat.premultiply(flipRotation) // Premultiply to apply rotation first
-        
-        const rigidBodyDesc = RAPIER.RigidBodyDesc.fixed()
-          .setTranslation(
-            colliderModel.position.x,
-            colliderModel.position.y,
-            colliderModel.position.z
-          )
-          .setRotation({
-            w: modelQuat.w,
-            x: modelQuat.x,
-            y: modelQuat.y,
-            z: modelQuat.z
-          })
-        
-        colliderRigidBody = world.createRigidBody(rigidBodyDesc)
-        
-        // Create collider from trimesh (vertices in local space, scaled)
-        const colliderDesc = RAPIER.ColliderDesc.trimesh(verticesArray, indicesArray)
-        colliderCollider = world.createCollider(colliderDesc, colliderRigidBody)
-        
-        console.log('Static mesh collider created', {
-          modelPosition: colliderModel.position,
-          modelRotation: colliderModel.quaternion,
-          modelScale: colliderModel.scale,
-          rigidBodyPosition: colliderRigidBody.translation(),
-          rigidBodyRotation: colliderRigidBody.rotation(),
-          verticesCount: verticesArray.length / 3,
-          indicesCount: indicesArray.length / 3
-        })
+      for (let i = 0; i < index.count; i++) {
+        allIndices.push(index.getX(i) + vertexOffset)
       }
+      vertexOffset += posAttr.count
     }
   })
+  
+  if (allIndices.length > 0) {
+    const verticesArray = new Float32Array(allVertices)
+    const indicesArray = new Uint32Array(allIndices)
+    
+    // Vertices are already in world space, so the rigid body sits at identity
+    colliderRigidBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed())
+    const colliderDesc = RAPIER.ColliderDesc.trimesh(verticesArray, indicesArray)
+    colliderCollider = world.createCollider(colliderDesc, colliderRigidBody)
+    
+    // Report the walkable floor height so spawn issues are easy to diagnose
+    let minY = Infinity, maxY = -Infinity
+    for (let i = 1; i < allVertices.length; i += 3) {
+      if (allVertices[i] < minY) minY = allVertices[i]
+      if (allVertices[i] > maxY) maxY = allVertices[i]
+    }
+    console.log('Static mesh collider created', {
+      verticesCount: verticesArray.length / 3,
+      indicesCount: indicesArray.length / 3,
+      worldYRange: [minY.toFixed(2), maxY.toFixed(2)]
+    })
+    
+    // If the player already sank below the floor during loading, rescue them
+    if (characterRigidBody) {
+      const t = characterRigidBody.translation()
+      if (t.y < 0.5) {
+        characterRigidBody.setTranslation(new RAPIER.Vector3(0, 2, 0), true)
+        characterRigidBody.setNextKinematicTranslation(new RAPIER.Vector3(0, 2, 0))
+        console.log('Player was below the floor — respawned at start')
+      }
+    }
+  } else {
+    console.warn('No indexed mesh found in collider model')
+  }
 }
 
 const loader = new GLTFLoader()
@@ -696,15 +817,51 @@ dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5
 loader.setDRACOLoader(dracoLoader)
 
 loader.load(
-  '/models/collider-v2.glb',
+  '/models/citycollider.glb',
   async (gltf) => {
-    colliderModel = gltf.scene
-    // Match splat's transform
-    colliderModel.scale.set(5, 5, 5)
-    colliderModel.rotation.y = 0
-    colliderModel.position.set(0, 0, 22)
-    colliderModel.visible = false // Hidden by default for FPS; toggle in GUI
+    const model = gltf.scene
+    // Match splat's transform (scale 1 — collider is in splat units)
+    model.scale.set(1, 1, 1)
+    model.rotation.y = 0
+    model.position.set(0, 0, 0)
+    model.visible = false // Hidden by default for FPS; toggle in GUI
+
+    // Build BVH acceleration BEFORE publishing the model — other systems
+    // (drones, NPCs, fog) start raycasting via getColliderModel() the moment
+    // it's non-null, and firstHitOnly raycasts throw without a bounds tree
+    model.traverse((o) => {
+      if (o.isMesh && o.geometry && !o.geometry.boundsTree) o.geometry.computeBoundsTree()
+      // Raycasts must hit walls from BOTH sides — the fog occlusion check
+      // shoots rays that often approach faces from behind, and one-sided
+      // materials make those rays pass straight through
+      if (o.isMesh && o.material) o.material.side = THREE.DoubleSide
+    })
+
+    colliderModel = model
     scene.add(colliderModel)
+
+    // Depth-only occluder: an invisible copy of the collider that writes
+    // ONLY to the depth buffer, so fog sprites are clipped by walls exactly
+    // like real geometry. Ordering is the whole trick — Spark's splats are
+    // transparent-pass at renderOrder 0, so drawing this at renderOrder 5
+    // (after them, before the mist at 8) means the splats never depth-test
+    // against it (no dark silhouettes), but the fog does.
+    const occluderMat = new THREE.MeshBasicMaterial({
+      colorWrite: false,     // draws nothing visible
+      depthWrite: true,
+      transparent: true,     // forces it into the transparent pass, after splats
+      side: THREE.DoubleSide,
+    })
+    const occluder = model.clone()
+    occluder.traverse((o) => {
+      if (o.isMesh) {
+        o.material = occluderMat
+        o.renderOrder = 5
+      }
+    })
+    occluder.visible = true
+    scene.add(occluder)
+
     console.log('Collider model loaded successfully')
     
     // Wait for physics to be ready, then create collider
@@ -735,6 +892,108 @@ gui.domElement.style.position = 'absolute'
 gui.domElement.style.top = '10px'
 gui.domElement.style.left = '10px'
 gui.domElement.style.zIndex = '100'
+
+// One button that saves the whole world state: every NPC placement, every
+// prop placement, and the current gun tune, all into localStorage at once.
+// (Edits already auto-save as you make them — this is the belt-and-suspenders
+// "I want to be SURE" button.)
+const saveAllBtn = gui.add({
+  saveAll: () => {
+    npcSystem.saveAll()
+    propSystem.saveAll()
+    gun.tune.save()
+    saveAllBtn.name('Saved!')
+    setTimeout(() => saveAllBtn.name('SAVE EVERYTHING'), 1500)
+    console.log('Saved: NPC placements, prop placements, gun tune')
+  },
+}, 'saveAll').name('SAVE EVERYTHING')
+
+// Arcane gun viewmodel (glow, particles, bullets, recoil, magic reload)
+const gun = createGunSystem({ scene, camera, gui })
+
+// Arcane UI kit: coin counter, quest tracker, talk prompt, dialogue plate
+const ui = createArcaneUI()
+
+// NPCs (idle-animated characters the player can talk to)
+const npcSystem = createNpcSystem({ scene, camera, gui, getColliderModel: () => colliderModel, ui, placementGizmo })
+
+// Decorative props (the mushroom-lit tavern stall)
+const propSystem = createPropSystem({ scene, gui, getColliderModel: () => colliderModel, placementGizmo })
+
+// Environmental mist (procedural drifting puffs, confined to the walkable area)
+const mist = createMistSystem({ scene, camera, gui, getColliderModel: () => colliderModel })
+
+// Damage feedback: red screen flash + camera shake when the player is hit
+const damageOverlay = document.createElement('div')
+damageOverlay.style.cssText = [
+  'position:fixed', 'inset:0', 'pointer-events:none', 'z-index:50',
+  'background:radial-gradient(ellipse at center, rgba(255,0,30,0) 35%, rgba(255,0,30,0.55) 100%)',
+  'opacity:0', 'transition:opacity 0.45s ease-out',
+].join(';')
+document.body.appendChild(damageOverlay)
+
+let damageShake = 0
+function onPlayerHit() {
+  damageOverlay.style.transition = 'none'
+  damageOverlay.style.opacity = '1'
+  // let the style apply, then fade out
+  requestAnimationFrame(() => {
+    damageOverlay.style.transition = 'opacity 0.45s ease-out'
+    damageOverlay.style.opacity = '0'
+  })
+  damageShake = 1
+}
+
+// Drone fighter enemies: slowly chase the player and fire bursts
+const dronePlayerPos = () => {
+  if (!characterRigidBody) return null
+  const t = characterRigidBody.translation()
+  return new THREE.Vector3(t.x, t.y + characterParams.eyeHeight, t.z)
+}
+const drone = createDroneSystem({
+  scene,
+  gui,
+  getColliderModel: () => colliderModel,
+  getPlayerPos: dronePlayerPos,
+  onPlayerHit,
+})
+// the little Ringed Sentinels — center-mounted gun, scattered down the alley
+const sentinelSpawns = [
+  { x: 1.5, y: 2.4, z: -12 },
+  { x: -1.4, y: 2.8, z: -15.5 },
+  { x: 0.4, y: 2.1, z: -18 },
+  { x: -0.9, y: 2.6, z: -7.5 },
+]
+const sentinels = sentinelSpawns.map((spawn, i) =>
+  createDroneSystem({
+    scene,
+    gui,
+    getColliderModel: () => colliderModel,
+    getPlayerPos: dronePlayerPos,
+    onPlayerHit,
+    name: `Ringed Sentinel ${i + 1}`,
+    modelUrl: '/drone2.glb',
+    settingsUrl: '/drone2-settings.json',
+    spawn,
+  })
+)
+const allDrones = [drone, ...sentinels]
+
+// Player bullets damage whichever drone they pass (red flash, breakdown, death fall)
+gun.setHitTest((pos, prevPos) => {
+  let hit = false
+  for (const d of allDrones) if (d.tryHit(pos, prevPos)) hit = true
+  return hit
+})
+
+// Gizmo's quest: clear the drones out of the alley, get paid
+const quest = createQuestSystem({ scene, camera, npcSystem, getDrones: () => allDrones, ui })
+
+// World coins: spinning pickups on the paths, glitter caches in the corners
+const pickups = createPickupSystem({ scene, camera, gui, getColliderModel: () => colliderModel, ui })
+
+// Courier errands: repeatable deliveries between characters, paid in coin
+const errands = createErrandSystem({ scene, camera, npcSystem, ui, questSystem: quest })
 
 // Physics debug controls
 const physicsFolder = gui.addFolder('Physics Debug')
@@ -817,6 +1076,7 @@ shooterFolder.add(shootSpawnOffset, 'y', -2, 2, 0.1).name('Y (up/down)').listen(
 
 // FPS Character Controls
 const fpsFolder = gui.addFolder('FPS Controls')
+fpsFolder.add(characterParams, 'eyeHeight', -1.5, 2.5, 0.025).name('Eye Height')
 fpsFolder.add(characterParams, 'walkSpeed', 0.01, 0.5, 0.01).name('Walk Speed')
 fpsFolder.add(characterParams, 'runSpeed', 0.01, 0.5, 0.01).name('Run Speed')
 fpsFolder.add(characterParams, 'jumpForce', 0.1, 1.0, 0.1).name('Jump Force').onChange(() => {
@@ -897,7 +1157,7 @@ scaleFolder.add(village.scale, 'x', 0.1, 5, 0.01).name('X').listen()
 scaleFolder.add(village.scale, 'y', 0.1, 5, 0.01).name('Y').listen()
 scaleFolder.add(village.scale, 'z', 0.1, 5, 0.01).name('Z').listen()
 // Uniform scale helper
-const uniformScaleObj = { value: 5 }
+const uniformScaleObj = { value: 1 }
 scaleFolder.add(uniformScaleObj, 'value', 0.1, 10, 0.01).name('Uniform Scale').onChange((val) => {
   village.scale.setScalar(val)
   if (colliderModel) {
@@ -916,35 +1176,10 @@ let colliderScaleFolder = null
 function updateColliderGUI() {
   if (!colliderModel) return
   
-  // Function to sync physics body with visual model
+  // Physics vertices are baked in world space, so any transform change
+  // requires rebuilding the trimesh from the model's new world matrix
   const syncPhysicsBody = () => {
-    if (colliderRigidBody && RAPIER && colliderModel) {
-      // Update model's world matrix to ensure quaternion is current
-      colliderModel.updateMatrixWorld(true)
-      
-      // Apply 180 degree rotation around X axis to match the initial flip
-      const modelQuat = colliderModel.quaternion.clone()
-      const flipRotation = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI)
-      modelQuat.premultiply(flipRotation) // Premultiply to apply rotation first
-      
-      colliderRigidBody.setTranslation(
-        new RAPIER.Vector3(
-          colliderModel.position.x,
-          colliderModel.position.y,
-          colliderModel.position.z
-        ),
-        true
-      )
-      colliderRigidBody.setRotation(
-        {
-          w: modelQuat.w,
-          x: modelQuat.x,
-          y: modelQuat.y,
-          z: modelQuat.z
-        },
-        true
-      )
-    }
+    createColliderFromModel()
   }
   
   // Collider Position controls
@@ -996,7 +1231,7 @@ function updateColliderGUI() {
   colliderScaleFolder.add(colliderModel.scale, 'y', 0.1, 10, 0.01).name('Y').listen()
   colliderScaleFolder.add(colliderModel.scale, 'z', 0.1, 10, 0.01).name('Z').listen()
   // Uniform scale helper for collider
-  const colliderUniformScaleObj = { value: 5 }
+  const colliderUniformScaleObj = { value: 1 }
   colliderScaleFolder.add(colliderUniformScaleObj, 'value', 0.1, 10, 0.01).name('Uniform Scale').onChange((val) => {
     colliderModel.scale.setScalar(val)
     // Recreate collider when scale changes
@@ -1039,6 +1274,16 @@ const VIGNETTE_FADE_SPEED = 4 // lerp factor per second
 // Chromatic aberration fade in run mode (target 0.4 when sprinting)
 let currentChromaticAberration = postProcessingParams.chromaticAberration
 
+// Bufo's tincture trip: saying yes to a free sample warps the whole screen
+// for a few seconds — liquid distortion, double vision, heavy chromatic
+// aberration. Anyone can trigger it with a 'bufo-trip' window event.
+let tripLevel = 0
+let tripUntil = 0
+let tripClock = 0
+window.addEventListener('bufo-trip', (e) => {
+  tripUntil = performance.now() + (e.detail?.duration ?? 5000)
+})
+
 // FPS counter
 let frameCount = 0
 let lastTime = performance.now()
@@ -1057,7 +1302,12 @@ fpsElement.style.borderRadius = '3px'
 fpsElement.style.zIndex = '1000'
 fpsElement.style.pointerEvents = 'none'
 fpsElement.textContent = 'FPS: 0'
+fpsElement.style.display = 'none' // hidden by default; toggle in GUI
 document.body.appendChild(fpsElement)
+gui.add({
+  get showFps() { return fpsElement.style.display !== 'none' },
+  set showFps(v) { fpsElement.style.display = v ? 'block' : 'none' },
+}, 'showFps').name('Show FPS')
 
 // Fullscreen button (bottom right)
 const fullscreenBtn = document.createElement('button')
@@ -1087,12 +1337,39 @@ const gamepadLookEuler = new THREE.Euler(0, 0, 0, 'YXZ')
 const GAMEPAD_LOOK_PITCH_MIN = -Math.PI / 2
 const GAMEPAD_LOOK_PITCH_MAX = Math.PI / 2
 
+// Debug handle (used by automated checks; harmless in normal play)
+window.__debug = {
+  get pos() { return characterRigidBody ? characterRigidBody.translation() : null },
+  get placement() { return placementControls },
+  get props() { return propSystem.props },
+  get ui() { return ui },
+  get camera() { return camera },
+  get keys() { return { ...keys } },
+  get mist() { return mist },
+  get drone() { return drone },
+  get sentinels() { return sentinels },
+  get npcs() { return npcSystem.npcs },
+  get quest() { return quest },
+  get pickups() { return pickups },
+  get errands() { return errands },
+  get gun() { return gun },
+  get ui() { return ui },
+  teleport(x, y, z) {
+    if (!characterRigidBody) return
+    characterRigidBody.setTranslation(new RAPIER.Vector3(x, y, z), true)
+    characterRigidBody.setNextKinematicTranslation(new RAPIER.Vector3(x, y, z))
+  },
+}
+
 // Animation loop
 const clock = new THREE.Clock()
 
 function animate() {
   requestAnimationFrame(animate)
-  const delta = clock.getDelta()
+  // Clamp delta: after the tab sits idle/backgrounded, the first frame back
+  // can report minutes of "elapsed time," which would slam every animation
+  // and time-accumulating shader forward in a single step
+  const delta = Math.min(clock.getDelta(), 0.1)
   
   const input = effectiveInput()
   const isLocked = document.pointerLockElement === renderer.domElement
@@ -1113,10 +1390,32 @@ function animate() {
   if (shootingNow) {
     const now = performance.now()
     if (now - lastShotTime >= SHOT_INTERVAL_MS) {
-      shootBall()
+      gun.fire()
       lastShotTime = now
     }
   }
+
+  // Gun viewmodel: idle sway, recoil, bullets, particles, reload magic
+  gun.update(delta)
+
+  // NPCs: idle animations + talk prompt proximity
+  npcSystem.update(delta)
+
+  // Environmental mist drift
+  mist.update(delta)
+
+  // Drone fighters: chase + shoot at the player
+  for (const d of allDrones) d.update(delta)
+
+  // Quest marker + coin payout
+  quest.update(delta)
+
+  // World coin pickups + courier errands
+  pickups.update(delta)
+  errands.update(delta)
+
+  // The key and chest appear in the world once the first quest is underway
+  if (quest.state !== 'brief') propSystem.revealQuestItems()
   
   // Step physics simulation
   if (world) {
@@ -1182,7 +1481,11 @@ function animate() {
         }
       }
       
-      if (!input.space && grounded) {
+      if (!colliderRigidBody) {
+        // level collision not loaded yet — hold the player in place so they
+        // can't fall through the not-yet-existing floor and get stuck in it
+        characterParams.jumpVelocity = 0
+      } else if (!input.space && grounded) {
         characterParams.jumpVelocity = 0
       } else {
         characterParams.jumpVelocity += jumpGravity * delta
@@ -1212,17 +1515,40 @@ function animate() {
       if (characterMesh) {
         characterMesh.position.set(newPosition.x, newPosition.y, newPosition.z)
       }
+      
+      // Feed movement state to the gun (walk bob, jump lag, landing dip)
+      const horizSpeed = Math.sqrt(characterParams.horizontalVelocity.x ** 2 + characterParams.horizontalVelocity.z ** 2)
+      gun.setMovementState({
+        speed: horizSpeed,
+        grounded,
+        vertVel: characterParams.jumpVelocity,
+        sprinting: input.shift
+      })
     }
     
     world.step()
-    
+
+    // Safety net: if the player ever ends up far below the level (fall-through
+    // during a slow load, bad spawn, etc.), respawn instead of soft-locking WASD
+    if (characterRigidBody) {
+      const t = characterRigidBody.translation()
+      if (t.y < -5) {
+        characterRigidBody.setTranslation(new RAPIER.Vector3(0, 2, 0), true)
+        characterRigidBody.setNextKinematicTranslation(new RAPIER.Vector3(0, 2, 0))
+        characterParams.jumpVelocity = 0
+        console.log('Player fell below the level — respawned at start')
+      }
+    }
+
     // Update camera to follow character immediately (first-person view)
     // Camera is attached to kinematic body and moves with it in real-time
     if (characterRigidBody) {
       const translation = characterRigidBody.translation()
-      // Camera is at character's eye level (y + 1.125 for height 2.25)
-      const cameraPosition = new THREE.Vector3(translation.x, translation.y + 1.125, translation.z)
-      camera.position.lerp(cameraPosition, delta * 30) // Smooth follow like example
+      // Camera is at character's eye level (adjustable via GUI)
+      const cameraPosition = new THREE.Vector3(translation.x, translation.y + characterParams.eyeHeight, translation.z)
+      // Clamp the follow factor: at low fps, delta*30 exceeds 1 and the camera
+      // overshoots the target every frame — a visible vibration when moving fast
+      camera.position.lerp(cameraPosition, Math.min(delta * 30, 1))
       
       // FOV change for sprint (keyboard shift or gamepad L1/L2)
       const isSprinting = input.shift
@@ -1231,8 +1557,16 @@ function animate() {
       
       if (camera instanceof THREE.PerspectiveCamera) {
         const targetFov = isSprinting && currentSpeed > 0.1 ? sprintFov : normalFov
-        camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, 10 * delta)
+        camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, Math.min(10 * delta, 1))
         camera.updateProjectionMatrix()
+      }
+
+      // Damage camera shake (decaying random jolt; the follow-lerp above
+      // pulls the camera back so it never drifts)
+      if (damageShake > 0) {
+        camera.position.x += (Math.random() - 0.5) * 0.09 * damageShake
+        camera.position.y += (Math.random() - 0.5) * 0.09 * damageShake
+        damageShake = Math.max(damageShake - delta * 4, 0)
       }
     }
     
@@ -1259,17 +1593,42 @@ function animate() {
   const targetVignette = isRunningMode ? 0.8 : postProcessingParams.vignetteIntensity
   currentVignetteIntensity = THREE.MathUtils.lerp(currentVignetteIntensity, targetVignette, Math.min(delta * VIGNETTE_FADE_SPEED, 1))
   postProcessPass.uniforms.vignetteIntensity.value = currentVignetteIntensity
-  const targetChromaticAberration = isRunningMode ? 0.4 : postProcessingParams.chromaticAberration
+  // Sprint keeps CA at the GUI value — the boosted 0.4 read as a color-split
+  // "glitch" against the new scene's neon lights
+  const targetChromaticAberration = postProcessingParams.chromaticAberration
   currentChromaticAberration = THREE.MathUtils.lerp(currentChromaticAberration, targetChromaticAberration, Math.min(delta * VIGNETTE_FADE_SPEED, 1))
   postProcessPass.uniforms.chromaticAberration.value = currentChromaticAberration
+
+  // Tincture trip: the dose creeps up slowly (~4s to fully hit), peaks,
+  // then wears off with the same woozy come-down
+  const tripActive = performance.now() < tripUntil
+  tripLevel = THREE.MathUtils.lerp(tripLevel, tripActive ? 1 : 0, Math.min(delta * (tripActive ? 0.6 : 1.3), 1))
+  if (!tripActive && tripLevel < 0.004) tripLevel = 0
+  tripClock += delta
+  // smoothstep the envelope so the onset starts as a whisper, not a jolt
+  const tripEased = tripLevel * tripLevel * (3 - 2 * tripLevel)
+  postProcessPass.uniforms.trip.value = tripEased
+  postProcessPass.uniforms.tripTime.value = tripClock
   
   // Render (with or without post-processing)
-  postProcessPass.uniforms.time.value = clock.getElapsedTime()
+  // Wrap the grain time: getElapsedTime() grows forever (even while the tab
+  // is idle), and large values destroy float precision in the grain shader,
+  // turning noise into streaky lines across the screen
+  postProcessPass.uniforms.time.value = clock.getElapsedTime() % 10
+  camera.updateMatrixWorld() // camera is parented to gunScene; refresh before world render
   if (postProcessingParams.enabled) {
     composer.render()
   } else {
     renderer.render(scene, camera)
   }
+
+  // Gun viewmodel pass: drawn after post-processing so vignette/tone-mapping/
+  // brightness/CA never affect the gun. Depth is cleared so the gun also never
+  // clips into walls.
+  renderer.autoClear = false
+  renderer.clearDepth()
+  renderer.render(gunScene, camera)
+  renderer.autoClear = true
   
   // Update FPS counter
   frameCount++
